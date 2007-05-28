@@ -14,16 +14,9 @@
 // Any of the packets that devmgr sends
 union packet {
 	devmgr_packet header;
-	devmgr_add_driver driver;
 	devmgr_driver_find_device device;
 	devmgr_device_get_info info;
 };
-
-// The header of a packet of this type, for data like this
-#define HEADER(TYPE, DATA) { TYPE, sizeof(DATA) - sizeof(devmgr_packet) }
-
-static cap_id devmgr;
-static u32 driver_id; // devmgr's for us
 
 static struct rtl_details **nics;
 static size_t rtl_count = 0;
@@ -51,39 +44,9 @@ static struct rtl_details *find_nic(u32 id){
 	return NULL;
 }
 
-// Tell devmgr what we are
-static bool set_info(void){
-	devmgr_driver_set_info ddsi = {
-		.header = HEADER(DEVMGR_DRIVER_SET_INFO, ddsi),
-		.id = { driver_id },
-		.subclass = true,
-		.classname = "Networking",
-		.subclassname = "Ethernet",
-		.name = "RTL8139",
-	};
-	return ipc_reply(devmgr, &ddsi, sizeof(ddsi), NULL, 0);
-}
-
-// Tell devmgr which devices we can handle
-static bool find_devices(void){
-	devmgr_driver_find_device ddfd = {
-		.header = HEADER(DEVMGR_DRIVER_FIND_DEVICE, ddfd),
-		.id = { driver_id },
-		.vend = RTL_VENDOR,
-		.dev = RTL_DEVICE,
-	};
-	return ipc_reply(devmgr, &ddfd, sizeof(ddfd), NULL, 0);
-}
-
 // Ask devmgr something about a device
 static void get_info(const struct rtl_details *nn, devmgr_info_type what){
-	devmgr_device_get_info ddgi = {
-		.header = HEADER(DEVMGR_DEVICE_GET_INFO, ddgi),
-		.id = { driver_id },
-		.Did = nn->id,
-		.dit = what,
-	};
-	if(!ipc_reply(devmgr, &ddgi, sizeof(ddgi), NULL, 0)){
+	if(!devmgr_dev_get_info(nn->id, what, 0)){
 		printf("RTL: FAILURE asking devmgr about it\n");
 	}
 }
@@ -133,20 +96,14 @@ static void got_info(const devmgr_device_get_info *ddgi){
 int main(void){
 	union packet p;
 	size_t s;
-	set_description("RTL");
-	// devmgr's the first to say something (it's what loader told it about us)
-	do{
-		devmgr.id = CAP_ALL;
-		s = ipc_recv(&devmgr, &p, sizeof(p), NULL, 0, true);
-	}while(s != sizeof(p.driver) || p.header.type != DEVMGR_ADD_DRIVER);
-	driver_id = p.driver.id;
-	printf("RTL: started (driver id = %u)\n", driver_id);
-	if(!set_info() || !find_devices()){
+	if(!devmgr_driv_init("RTL8139", "Ethernet", "Networking")
+			|| !devmgr_driv_find_devices(RTL_VENDOR, RTL_DEVICE)){
 		printf("RTL: FAILURE telling devmgr about us\n");
 		return 1;
 	}
+	printf("RTL: started\n");
 	while(1){
-		cap_id from = devmgr;
+		cap_id from = devmgr_get_cap();
 		s = ipc_recv(&from, &p, sizeof(p), NULL, 0, true);
 		if(s == 0){
 			continue; // (it doesn't wait yet)
