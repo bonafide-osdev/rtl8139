@@ -6,7 +6,9 @@
 #ifndef rtl8139_h
 #define rtl8139_h
 
+#include <pthread.h>
 #include "sys/types.h"
+#include "net/net.h"
 
 #define RTL_VENDOR 0x10EC
 #define RTL_DEVICE 0x8139
@@ -100,18 +102,28 @@ struct rtl8139_buf {
 
 struct rtl_details {
 	u32 id; // what devmgr calls this device
+	bool ready; // is it working yet ?
+	u32 net_id; // what net calls it (0: net doesn't know about it yet)
+	pthread_mutex_t lock; // (its interrupts have a thread, and packets to send don't come from that)
 	u16 iobase;
 	u8 irq;
 	u8 mac[6];
 	struct rtl8139_buf tx[RTL_TX_BUFFERS];
 	struct rtl8139_buf rx;
 	size_t rx_offset; // where the next packet will be
+	union { // the last one
+		net_data packet;
+		u8 space[sizeof(net_data) + NET_MAX_PACKET];
+	} received;
 	// How many packets have been queued, and how many of those are done
 	unsigned tx_queue, tx_complete;
 };
 
 // Start one. (iobase and irq have to be set)
 bool init_rtl8139(struct rtl_details *rd);
+
+// It got a packet (this is in main.c)
+void rtl_new_packet(struct rtl_details *rd, net_data *packet);
 
 // Queue a packet to be sent. false: there isn't room for it
 bool rtl_send_packet(struct rtl_details *rd, const void *packet, size_t length);

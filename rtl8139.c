@@ -12,7 +12,7 @@
 
 #define MIN_PACKET 60 // (without the CRC, which the card adds)
 
-bool rtl_send_packet(struct rtl_details *rd, const void *packet, size_t length){
+static bool queue_packet(struct rtl_details *rd, const void *packet, size_t length){
 	unsigned n = rd->tx_queue % RTL_TX_BUFFERS;
 	if(rd->tx_queue - rd->tx_complete >= RTL_TX_BUFFERS){
 		printf("RTL: too many packets at once\n");
@@ -30,6 +30,13 @@ bool rtl_send_packet(struct rtl_details *rd, const void *packet, size_t length){
 	rd->tx_queue++;
 	outportl(rd->iobase + TSD0 + n * 4, length | TSD_EARLY); // (this starts it)
 	return true;
+}
+
+bool rtl_send_packet(struct rtl_details *rd, const void *packet, size_t length){
+	pthread_mutex_lock(&rd->lock);
+	bool queued = queue_packet(rd, packet, length);
+	pthread_mutex_unlock(&rd->lock);
+	return queued;
 }
 
 static bool rtl_packet_ok(const struct rtl_packet_header *header){
@@ -75,6 +82,14 @@ static bool init_rtl8139_hard(struct rtl_details *rd){
 	return true;
 }
 
+// Copy from the receive buffer. What doesn't fit before its end is at its start
+static void copy_received(const struct rtl_details *rd, void *to, size_t offset, size_t length){
+	offset %= RTL_RX_SIZE;
+	size_t first = (length < RTL_RX_SIZE - offset) ? length : RTL_RX_SIZE - offset;
+	memcpy(to, rd->rx.addr + offset, first);
+	memcpy((u8 *)to + first, rd->rx.addr, length - first);
+}
+
 static void rtl_received(struct rtl_details *rd){
 	while(!(inportb(rd->iobase + CR) & CR_BUFE)){
 		struct rtl_packet_header header;
@@ -87,9 +102,15 @@ static void rtl_received(struct rtl_details *rd){
 			}
 			return;
 		}
-		// NEW PACKET, tell higher level (there isn't one yet). It's after the
-		// header, and what doesn't fit before the buffer's end is at its start
-		size_t length = sizeof(header) + header.plength;
+		// NEW PACKET, tell higher level. It's after the header
+		size_t length = header.plength - 4; // (without the CRC)
+		if(rd->net_id != 0 && length <= NET_MAX_PACKET){
+			net_data *packet = &rd->received.packet;
+			copy_received(rd, packet->data, rd->rx_offset + sizeof(header), length);
+			packet->length = length;
+			rtl_new_packet(rd, packet);
+		}
+		length = sizeof(header) + header.plength;
 		// (the next is on a multiple of 4)
 		rd->rx_offset = ((rd->rx_offset + length + 3) & ~(size_t)3) % RTL_RX_SIZE;
 		outportw(rd->iobase + CAPR, rd->rx_offset - 0x10);
@@ -111,6 +132,7 @@ static void rtl_sent(struct rtl_details *rd){
 
 void rtl_inthandler(struct rtl_details *rd){
 	u16 isr;
+	pthread_mutex_lock(&rd->lock);
 	while((isr = inportw(rd->iobase + ISR)) != 0){
 		// (first, so that there's another interrupt for what comes after this)
 		outportw(rd->iobase + ISR, isr);
@@ -121,6 +143,7 @@ void rtl_inthandler(struct rtl_details *rd){
 			rtl_received(rd);
 		}
 	}
+	pthread_mutex_unlock(&rd->lock);
 }
 
 #define DMA_SIZE 0x10000
@@ -158,6 +181,10 @@ static const char *rtl_type(u32 tcr){
 
 bool init_rtl8139(struct rtl_details *rd){
 	printf("RTL: iobase = 0x%x, irq = %u\n", rd->iobase, rd->irq);
+	if(pthread_mutex_init(&rd->lock, NULL) != 0){
+		printf("RTL: FAILURE making a lock\n");
+		return false;
+	}
 	u32 tcr = inportl(rd->iobase + TCR);
 	if(tcr == 0xFFFFFFFF){
 		printf("RTL: FAILURE, the card isn't there\n");
