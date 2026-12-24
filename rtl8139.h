@@ -93,7 +93,14 @@ struct rtl_packet_header {
 
 #define RTL_TX_BUFFERS 4
 #define RTL_TX_SIZE 1792 // the longest that it can send
+#define RTL_WAITING 64 // how many can wait for one of those buffers
 #define RTL_RX_SIZE 0x4000
+
+// A packet that's waiting to be sent
+struct rtl_waiting {
+	size_t length;
+	u8 data[RTL_TX_SIZE];
+};
 
 struct rtl8139_buf {
 	u8 *addr;
@@ -117,6 +124,9 @@ struct rtl_details {
 	} received;
 	// How many packets have been queued, and how many of those are done
 	unsigned tx_queue, tx_complete;
+	// The ones that it hasn't got yet, from wait_first to wait_next
+	struct rtl_waiting waiting[RTL_WAITING];
+	unsigned wait_first, wait_next;
 };
 
 // Start one. (iobase and irq have to be set)

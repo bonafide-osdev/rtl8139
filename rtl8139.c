@@ -12,16 +12,27 @@
 
 #define MIN_PACKET 60 // (without the CRC, which the card adds)
 
-static bool queue_packet(struct rtl_details *rd, const void *packet, size_t length){
-	unsigned n = rd->tx_queue % RTL_TX_BUFFERS;
-	if(rd->tx_queue - rd->tx_complete >= RTL_TX_BUFFERS){
-		printf("RTL: too many packets at once\n");
-		return false;
+// Which packets has it finished with ?
+static void rtl_sent(struct rtl_details *rd){
+	while(rd->tx_complete != rd->tx_queue){
+		u32 status = inportl(rd->iobase + TSD0 + (rd->tx_complete % RTL_TX_BUFFERS) * 4);
+		if(!(status & (TSD_TOK | TSD_TUN | TSD_TABT))){
+			break; // (it's still sending this one)
+		}
+		if(!(status & TSD_TOK)){
+			printf("RTL: couldn't send a packet (0x%x)\n", (unsigned)status);
+		}
+		rd->tx_complete++;
 	}
-	if(length > RTL_TX_SIZE){
-		printf("RTL: packet is longer than %u bytes\n", RTL_TX_SIZE);
-		return false;
-	}
+}
+
+static bool is_full(const struct rtl_details *rd){
+	return rd->tx_queue - rd->tx_complete >= RTL_TX_BUFFERS;
+}
+
+// Give it a packet. (It isn't full)
+static void start_sending(struct rtl_details *rd, const void *packet, size_t length){
+	const unsigned n = rd->tx_queue % RTL_TX_BUFFERS;
 	memcpy(rd->tx[n].addr, packet, length);
 	if(length < MIN_PACKET){
 		memset(rd->tx[n].addr + length, 0, MIN_PACKET - length);
@@ -29,6 +40,36 @@ static bool queue_packet(struct rtl_details *rd, const void *packet, size_t leng
 	}
 	rd->tx_queue++;
 	outportl(rd->iobase + TSD0 + n * 4, length | TSD_EARLY); // (this starts it)
+}
+
+// Send as many as it can take of those that are waiting
+static void send_waiting(struct rtl_details *rd){
+	rtl_sent(rd);
+	while(rd->wait_first != rd->wait_next && !is_full(rd)){
+		const struct rtl_waiting *w = &rd->waiting[rd->wait_first % RTL_WAITING];
+		start_sending(rd, w->data, w->length);
+		rd->wait_first++;
+	}
+}
+
+static bool queue_packet(struct rtl_details *rd, const void *packet, size_t length){
+	if(length > RTL_TX_SIZE){
+		printf("RTL: packet is longer than %u bytes\n", RTL_TX_SIZE);
+		return false;
+	}
+	send_waiting(rd); // (its interrupt could be on the way)
+	if(rd->wait_first == rd->wait_next && !is_full(rd)){
+		start_sending(rd, packet, length);
+		return true;
+	}
+	// (it only has a few buffers, and TCP sends a lot at once)
+	if(rd->wait_next - rd->wait_first >= RTL_WAITING){
+		printf("RTL: too many packets at once\n");
+		return false;
+	}
+	struct rtl_waiting *w = &rd->waiting[rd->wait_next++ % RTL_WAITING];
+	w->length = length;
+	memcpy(w->data, packet, length);
 	return true;
 }
 
@@ -117,31 +158,16 @@ static void rtl_received(struct rtl_details *rd){
 	}
 }
 
-static void rtl_sent(struct rtl_details *rd){
-	while(rd->tx_complete != rd->tx_queue){
-		u32 status = inportl(rd->iobase + TSD0 + (rd->tx_complete % RTL_TX_BUFFERS) * 4);
-		if(!(status & (TSD_TOK | TSD_TUN | TSD_TABT))){
-			break; // (it's still sending this one)
-		}
-		if(!(status & TSD_TOK)){
-			printf("RTL: couldn't send a packet (0x%x)\n", (unsigned)status);
-		}
-		rd->tx_complete++;
-	}
-}
-
 void rtl_inthandler(struct rtl_details *rd){
 	u16 isr;
 	pthread_mutex_lock(&rd->lock);
 	while((isr = inportw(rd->iobase + ISR)) != 0){
 		// (first, so that there's another interrupt for what comes after this)
 		outportw(rd->iobase + ISR, isr);
-		if(isr & (ISR_TOK | ISR_TER)){
-			rtl_sent(rd);
-		}
 		if(isr & (ISR_ROK | ISR_RER | ISR_RXOVW | ISR_FIFOOVW)){
 			rtl_received(rd);
 		}
+		send_waiting(rd);
 	}
 	pthread_mutex_unlock(&rd->lock);
 }
