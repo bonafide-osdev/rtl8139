@@ -7,6 +7,7 @@
 #include "string.h"
 #include "extra/diag.h"
 #include "extra/io.h"
+#include "devmgr/devmgr.h"
 
 #include "rtl8139.h"
 
@@ -224,6 +225,7 @@ bool init_rtl8139(struct rtl_details *rd){
 		printf("RTL: FAILURE resetting the card\n");
 		return false;
 	}
+	devmgr_dev_was_reset(rd->id);
 	for(int i = 0; i < 6; i++){
 		rd->mac[i] = inportb(rd->iobase + IDR0 + i);
 	}
